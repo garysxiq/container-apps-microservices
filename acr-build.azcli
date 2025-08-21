@@ -1,0 +1,50 @@
+RESOURCE_GROUP="rg-conapp-$RANDOM"
+ACR_NAME="sandbox$RANDOM$RANDOM"
+location=eastus
+environment="worldtrip-env$RANDOM"
+worldtripclientImage=worldtripclient
+worldtripapiImage=worldtripapi
+
+# create rg
+az group create --name $RESOURCE_GROUP --location $location
+
+# create acr
+az acr create --resource-group $RESOURCE_GROUP --name $ACR_NAME --sku Basic --admin-enabled true
+
+# build worldtripapi and push to acr
+az acr build --registry $ACR_NAME --image "$worldtripapiImage:{{.Run.ID}}" --file ./WorldTripInfo/Dockerfile .
+
+# list acr runs and get the latest run id
+RUN_ID=$(az acr task list-runs --registry $ACR_NAME --query '[0].runId' -o tsv)
+echo "Run ID: $RUN_ID"
+
+# deploy container app for world trip api
+az containerapp up --name worldtripapi --resource-group $RESOURCE_GROUP --location $location --environment "$environment" --image "$ACR_NAME.azurecr.io/$worldtripapiImage:$RUN_ID" --target-port 5096 --ingress internal
+
+# get worldtripapi FQDN
+API_FQDN=$(az containerapp show --name worldtripapi --resource-group $RESOURCE_GROUP --query properties.configuration.ingress.fqdn -o tsv)
+echo "API FQDN: $API_FQDN"
+DOTNET_FQDN="https://$API_FQDN"
+echo "DOTNET_FQDN: $DOTNET_FQDN"
+
+# build worldtripclient and push to acr
+cd WorldTripClient
+az acr build --registry $ACR_NAME --image "$worldtripclientImage:{{.Run.ID}}" --file ./Dockerfile . --build-arg "DOTNET_FQDN=$DOTNET_FQDN"
+cd ..
+
+# list acr runs and get the latest run id
+RUN_ID=$(az acr task list-runs --registry $ACR_NAME --query '[0].runId' -o tsv)
+echo "Run ID: $RUN_ID"
+
+# deploy container app for world trip client
+az containerapp up --name worldtripclient --resource-group $RESOURCE_GROUP --location $location --environment "$environment" --image "$ACR_NAME.azurecr.io/$worldtripclientImage:$RUN_ID" --target-port 80 --ingress external
+
+# get worldtripclient FQDN
+CLIENT_FQDN=$(az containerapp show --name worldtripclient --resource-group $RESOURCE_GROUP --query properties.configuration.ingress.fqdn -o tsv)
+echo "Client FQDN: $CLIENT_FQDN"
+
+# add fqdn to CORS for API
+az containerapp ingress cors update --name worldtripapi --resource-group $RESOURCE_GROUP --allowed-origins "https://$CLIENT_FQDN" --allowed-methods GET
+
+# add AllowedOrigin environment variable to worldtripapi
+az containerapp update -n worldtripapi -g $RESOURCE_GROUP --set-env-vars AllowedOrigins="https://$CLIENT_FQDN"
